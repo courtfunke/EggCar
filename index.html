@@ -57,10 +57,14 @@
   .board { column-gap: .8em; font-size: 16px; }
   .group {
     break-inside: avoid; display: inline-block; width: 100%;
+    box-decoration-break: clone; -webkit-box-decoration-break: clone;
     background: var(--card); border: 2px solid var(--line); border-radius: 1em;
     box-shadow: var(--shadow); padding: .4em .8em .3em; margin-bottom: .7em;
     animation: pop .4s ease both;
   }
+  /* A whole class in one bubble may continue into the next column */
+  .group.big { display: block; break-inside: auto; }
+  .stu { break-inside: avoid; }
   .group.all-hatched { border-color: var(--yolk); background: linear-gradient(180deg, #fffbe8, #fff); }
   @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
@@ -190,8 +194,8 @@
 /* =========================================================
    SETTINGS
    ========================================================= */
-const SHEET_ID   = "1kPS2ggL5fbPn51m6TvhCfranGeJ9z_0xDW5pOVneqvI";
-const SHEET_TAB  = "Form Responses 1";   // tab name at the bottom of the sheet
+const SHEET_ID   = "17jQ6MdgQMR4eeFlo5RJJ2R4V1h5WwyXRquZZMceFrJk";
+const SHEET_TAB  = "Responses";          // tab name at the bottom of the sheet
 const REFRESH_SECONDS = 60;               // how often the board reloads
 
 /* The five steps, matched to the sheet by the capitalised word in each column header. */
@@ -243,35 +247,40 @@ async function loadSheet() {
 }
 
 /* =========================================================
-   Turn form responses into one record per student.
-   The form has repeated sections (one per teacher), each starting
-   with a "Name" column, followed by group + the five step columns.
-   A student's step counts as done if ANY of their rows says Yes.
+   Turn the sheet into one record per student.
+   Works with a simple table (Teacher | Student | Q1 ASK | Q2 EXPLORE ...)
+   and with the older form layout that repeats a "Name" section per teacher.
+   A step counts as done when ANY column for that step has something in it
+   (text, "Yes", "✅ View", a link...) — except "No", "False" or "0".
+   If a step has more than one column (e.g. Q3 MODEL and Q6 MODEL), either one counts.
    ========================================================= */
 function buildStudents({ headers, rows }) {
-  let teacherCol = -1, timeCol = -1;
+  let teacherCol = -1, timeCol = -1, groupCol = -1;
   const sections = [];
   let current = null;
+  const isNameHeader = l => ["name", "student", "student name", "your name", "students"].includes(l);
 
   headers.forEach((h, i) => {
     const lower = h.toLowerCase();
-    if (lower === "name" || lower === "student name" || lower === "your name") {
+    if (isNameHeader(lower)) {
       current = { name: i, group: -1, steps: {} };
       sections.push(current);
       return;
     }
-    if (!current) {
-      if (lower.includes("teacher")) teacherCol = i;
-      if (lower.includes("timestamp")) timeCol = i;
-      return;
-    }
-    if (lower.includes("group")) { current.group = i; return; }
+    if (lower.includes("teacher")) { teacherCol = i; return; }
+    if (lower.includes("timestamp")) { timeCol = i; return; }
+    if (lower.includes("group")) { if (current) current.group = i; else groupCol = i; return; }
+    if (!current) return;
     STEPS.forEach(step => {
-      if (new RegExp("\\b" + step + "\\b").test(h) && current.steps[step] == null) current.steps[step] = i;
+      if (new RegExp("\\b" + step + "\\b", "i").test(h)) (current.steps[step] = current.steps[step] || []).push(i);
     });
   });
 
-  const isYes = v => /^\s*(y|yes|true|done|x|✓)\s*$/i.test(v || "");
+  // A step column that appears before the name column (rare) still belongs to the first section
+  const isDone = v => {
+    const t = String(v || "").trim();
+    return t !== "" && !/^(no|n|false|0|❌|not yet)$/i.test(t);
+  };
   const students = new Map();
 
   rows.forEach(row => {
@@ -285,11 +294,11 @@ function buildStudents({ headers, rows }) {
         students.set(key, { name: rawName, teacher, group: "", done: {}, last: "" });
       }
       const s = students.get(key);
-      const grp = sec.group >= 0 ? (row[sec.group] || "").trim() : "";
+      const gc = sec.group >= 0 ? sec.group : groupCol;
+      const grp = gc >= 0 ? (row[gc] || "").trim() : "";
       if (grp) s.group = grp.replace(/\.0$/, "");
       STEPS.forEach(step => {
-        const col = sec.steps[step];
-        if (col != null && isYes(row[col])) s.done[step] = true;
+        (sec.steps[step] || []).forEach(col => { if (isDone(row[col])) s.done[step] = true; });
       });
       if (time) s.last = time;
     });
@@ -338,7 +347,11 @@ function fillFilters() {
   const keep = teacherEl.value;
   const teachers = [...new Set(allStudents.map(s => s.teacher).filter(Boolean))].sort();
   teacherEl.innerHTML = `<option value="">All teachers</option>` + teachers.map(t => `<option>${esc(t)}</option>`).join("");
+  // A link ending in ?teacher=Guntly opens straight to that class
+  const fromLink = new URLSearchParams(location.search).get("teacher") || "";
+  const linked = teachers.find(t => t.toLowerCase() === fromLink.trim().toLowerCase());
   if (teachers.includes(keep)) teacherEl.value = keep;
+  else if (linked && !teacherEl.dataset.touched) teacherEl.value = linked;
   teacherEl.style.display = teachers.length > 1 ? "" : "none";
 }
 
@@ -405,11 +418,13 @@ function render() {
     return;
   }
 
-  // Bundle students into their groups (separate bubbles per teacher if there are several)
+  // Bundle students into their groups if the sheet has a Group column;
+  // otherwise give each teacher's class its own bubble.
   const multiTeacher = new Set(list.map(s => s.teacher)).size > 1;
+  const byTeacher = !allStudents.some(s => s.group);
   const groups = new Map();
   list.forEach(s => {
-    const k = (multiTeacher ? s.teacher : "") + "|" + (s.group || "");
+    const k = (multiTeacher || byTeacher ? s.teacher : "") + "|" + (byTeacher ? "" : (s.group || ""));
     if (!groups.has(k)) groups.set(k, { teacher: s.teacher, group: s.group, kids: [] });
     groups.get(k).kids.push(s);
   });
@@ -419,13 +434,15 @@ function render() {
     a.group.localeCompare(b.group));
 
   board.innerHTML = ordered.map((g, idx) => {
-    g.kids.sort((a, b) => a.name.localeCompare(b.name));
+    g.kids.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     const allDone = g.kids.every(k => k.doneCount === STEPS.length);
-    const title = g.group ? `Group ${esc(g.group)}` : "No group yet";
+    const title = byTeacher ? (g.teacher ? esc(g.teacher) : "Class")
+      : g.group ? `Group ${esc(g.group)}` : "No group yet";
+    const sub = !byTeacher && multiTeacher && g.teacher ? `<small>${esc(g.teacher)}</small>` : "";
     return `
-      <section class="group${allDone ? " all-hatched" : ""}" style="animation-delay:${Math.min(idx * 40, 500)}ms">
+      <section class="group${allDone ? " all-hatched" : ""}${g.kids.length > 8 ? " big" : ""}" style="animation-delay:${Math.min(idx * 40, 500)}ms">
         <div class="ghead">
-          <b>${title}${multiTeacher && g.teacher ? `<small>${esc(g.teacher)}</small>` : ""}</b>
+          <b>${title}${sub}</b>
           <div class="labels">${STEPS.map((st, i) => `<span style="left:${stepPos(i)}%">${st}</span>`).join("")}</div>
         </div>
         ${g.kids.map(studentRow).join("")}
@@ -491,7 +508,7 @@ async function refresh() {
   }
 }
 
-[searchEl, teacherEl].forEach(el => el.addEventListener("input", () => { previousPositions.clear(); render(); }));
+[searchEl, teacherEl].forEach(el => el.addEventListener("input", () => { teacherEl.dataset.touched = "1"; previousPositions.clear(); render(); }));
 document.getElementById("refreshBtn").addEventListener("click", refresh);
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitToScreen);
 refresh();

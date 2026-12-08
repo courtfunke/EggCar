@@ -61,19 +61,16 @@
   /* ---------- Board: group bubbles in balanced columns.
      Everything inside is sized in em, so the script can shrink or grow
      the whole board (font-size) until the class fits on one screen. ---------- */
-  .board { column-gap: .8em; font-size: 16px; }
+  /* Columns are built by the script (plain flex boxes, no CSS multi-column),
+     which keeps eggs and signs from being drawn in the wrong place. */
+  .board { display: flex; gap: .8em; align-items: flex-start; font-size: 16px; }
+  .col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: .7em; }
   .group {
-    break-inside: avoid; display: inline-block; width: 100%;
-    box-decoration-break: clone; -webkit-box-decoration-break: clone;
     background: var(--card); border: 2px solid var(--line); border-radius: 1em;
-    box-shadow: var(--shadow); padding: .4em .8em .3em; margin-bottom: .7em;
-    animation: pop .4s ease both;
+    box-shadow: var(--shadow); padding: .4em .8em .3em;
   }
-  /* A whole class in one bubble may continue into the next column */
-  .group.big { display: block; break-inside: auto; }
-  .stu { break-inside: avoid; }
+  .ghead b .cont { font-family: "Nunito"; font-weight: 700; font-size: .62em; color: var(--ink-soft); margin-left: .35em; }
   .group.all-hatched { border-color: var(--yolk); background: linear-gradient(180deg, #fffbe8, #fff); }
-  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
   .ghead, .stu { display: grid; grid-template-columns: 6.8em 1fr; align-items: center; }
   .ghead { min-height: 1.6em; padding: .1em 0; border-bottom: 2px dotted var(--line); margin-bottom: .1em; }
@@ -102,12 +99,12 @@
     font-size: .52em; font-weight: 800; color: var(--nest-dark);
     background: var(--yolk); border-radius: 99px; padding: .15em .65em .2em;
     box-shadow: 0 .15em 0 var(--yolk-deep); z-index: 3;
-    animation: signPop .5s .6s cubic-bezier(.5,1.8,.5,1) both;
   }
   .sign::after {
     content: ""; position: absolute; left: 50%; top: -.4em; transform: translateX(-50%);
     border: .4em solid transparent; border-bottom-color: var(--yolk); border-top: 0;
   }
+  .sign.new { animation: signPop .5s .6s cubic-bezier(.5,1.8,.5,1) both; }
   .sign i { font-style: normal; margin-right: .2em; }
   @keyframes signPop { from { opacity: 0; transform: translateX(-50%) scale(.4); } }
   .rail { left: 0; right: 20%; background: repeating-linear-gradient(90deg, var(--straw) 0 .5em, #f3dcae .5em .9em); }
@@ -133,6 +130,7 @@
   .egg.bounce { animation: hop 1.1s ease; }
   @keyframes hop { 0%,60%,100% { margin-top: 0; } 35% { margin-top: -.6em; } 75% { margin-top: -.2em; } }
 
+  .board > .msg { flex: 1; }
   .msg {
     background: var(--card); border: 2px dashed var(--straw); border-radius: 18px;
     padding: 24px 20px; text-align: center; color: var(--ink-soft); font-weight: 600; font-size: 16px;
@@ -333,6 +331,9 @@ const teacherEl = document.getElementById("teacherFilter");
 let allStudents = [];
 let wantedTeacher = "";   // the class to show ("" = all)
 let previousPositions = new Map();
+let previousSigns = new Map();   // which sign each student had last time
+let lastSignature = "";
+let laidOut = null;              // { groups, rowHtml } used to build columns
 
 function eggSvg(hatched) {
   if (hatched) {
@@ -391,7 +392,7 @@ function studentRow(s) {
   const segW = stepPos(1);
   // Only show the next-step sign when every earlier step is finished (no skipped steps)
   const sign = s.furthest >= 0 && s.doneCount === s.furthest + 1 && NEXT_SIGNS[s.furthest]
-    ? `<div class="sign" style="left:${stepPos(s.furthest) + segW / 2}% "><i>${NEXT_SIGNS[s.furthest].icon}</i>${NEXT_SIGNS[s.furthest].text}</div>`
+    ? `<div class="sign${previousSigns.get(key) === s.furthest ? "" : " new"}" style="left:${stepPos(s.furthest) + segW / 2}%"><i>${NEXT_SIGNS[s.furthest].icon}</i>${NEXT_SIGNS[s.furthest].text}</div>`
     : "";
   const tip = hatched ? "Finished all five steps!"
     : skipped.length ? `Skipped: ${skipped.join(", ")}` : `${s.doneCount}/5 done · next: ${nextStep}`;
@@ -411,19 +412,21 @@ function studentRow(s) {
     </div>`;
 }
 
-function render() {
+function render(force) {
   const q = searchEl.value.trim().toLowerCase();
   const list = allStudents.filter(s =>
     (!q || s.name.toLowerCase().includes(q)) && (!teacherEl.value || s.teacher === teacherEl.value));
 
-  if (!allStudents.length) {
-    board.style.columnCount = "";
-    board.innerHTML = `<div class="msg"><h2>The nest is empty 🥚</h2>No form responses yet. Students will appear here as soon as they submit.</div>`;
-    return;
-  }
-  if (!list.length) {
-    board.style.columnCount = "";
-    board.innerHTML = `<div class="msg">No students match that search.</div>`;
+  // Nothing changed since the last refresh? Leave the board alone (no flicker).
+  const signature = JSON.stringify([q, teacherEl.value, list.map(s => [s.teacher, s.name, s.group, STEPS.map(st => !!s.done[st])])]);
+  if (!force && signature === lastSignature) return;
+  lastSignature = signature;
+
+  if (!allStudents.length || !list.length) {
+    laidOut = null;
+    board.innerHTML = !allStudents.length
+      ? `<div class="msg"><h2>The nest is empty 🥚</h2>No form responses yet. Students will appear here as soon as they submit.</div>`
+      : `<div class="msg">No students match that search.</div>`;
     return;
   }
 
@@ -441,30 +444,70 @@ function render() {
     a.teacher.localeCompare(b.teacher) ||
     ((parseFloat(a.group) || 9999) - (parseFloat(b.group) || 9999)) ||
     a.group.localeCompare(b.group));
-
-  board.innerHTML = ordered.map((g, idx) => {
+  ordered.forEach(g => {
     g.kids.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const allDone = g.kids.every(k => k.doneCount === STEPS.length);
-    const title = byTeacher ? (g.teacher ? esc(g.teacher) : "Class")
+    g.allDone = g.kids.every(k => k.doneCount === STEPS.length);
+    g.title = byTeacher ? (g.teacher ? esc(g.teacher) : "Class")
       : g.group ? `Group ${esc(g.group)}` : "No group yet";
-    const sub = !byTeacher && multiTeacher && g.teacher ? `<small>${esc(g.teacher)}</small>` : "";
-    return `
-      <section class="group${allDone ? " all-hatched" : ""}${g.kids.length > 8 ? " big" : ""}" style="animation-delay:${Math.min(idx * 40, 500)}ms">
-        <div class="ghead">
-          <b>${title}${sub}</b>
-          <div class="labels">${STEPS.map((st, i) => `<span style="left:${stepPos(i)}%">${st}</span>`).join("")}</div>
-        </div>
-        ${g.kids.map(studentRow).join("")}
-      </section>`;
-  }).join("");
+    g.sub = !byTeacher && multiTeacher && g.teacher ? `<small>${esc(g.teacher)}</small>` : "";
+  });
 
+  const rowHtml = new Map(list.map(s => [keyFor(s), studentRow(s)]));
+  laidOut = { groups: ordered, rowHtml };
   fitToScreen();
 
+  // Slide eggs / fills from where they were to where they are now
   requestAnimationFrame(() => requestAnimationFrame(() => {
     board.querySelectorAll(".egg").forEach(el => { el.style.left = el.dataset.to + "%"; });
     board.querySelectorAll(".fill").forEach(el => { el.style.width = el.dataset.to + "%"; });
   }));
-  list.forEach(s => previousPositions.set(keyFor(s), pctFor(s)));
+  list.forEach(s => {
+    previousPositions.set(keyFor(s), pctFor(s));
+    previousSigns.set(keyFor(s), s.furthest);
+  });
+  // Later re-layouts (e.g. window resize) use the settled versions — no replayed animations
+  laidOut.rowHtml = new Map(list.map(s => [keyFor(s), studentRow(s)]));
+}
+
+/* Split the groups into `cols` columns of roughly equal height, keeping
+   order. Small groups stay whole; a big class may continue in the next
+   column with its own header ("cont."). */
+const ROW_H = 3.05, CARD_H = 2.6;   // approximate heights in em
+function buildColumns(cols) {
+  const { groups, rowHtml } = laidOut;
+  const total = groups.reduce((t, g) => t + CARD_H + g.kids.length * ROW_H, 0);
+  const target = total / cols;
+  const columns = [[]];
+  let used = 0;
+  const newCol = () => { columns.push([]); used = 0; };
+  groups.forEach(g => {
+    let kids = g.kids.slice(), part = 0;
+    while (kids.length) {
+      const last = columns.length >= cols;
+      const space = last ? Infinity : target - used;
+      const need = CARD_H + kids.length * ROW_H;
+      let take;
+      if (need <= space + ROW_H * 0.5) take = kids.length;
+      else if (kids.length <= 6 || g.kids.length <= 8) { if (used > 0) { newCol(); continue; } take = kids.length; }
+      else {
+        take = Math.floor((space - CARD_H) / ROW_H + 0.5);
+        if (take < 2) { if (used > 0) { newCol(); continue; } take = Math.max(2, take); }
+        take = Math.min(take, kids.length);
+      }
+      columns[columns.length - 1].push({ g, kids: kids.slice(0, take), cont: part > 0 });
+      used += CARD_H + take * ROW_H;
+      kids = kids.slice(take); part++;
+      if (kids.length && !last) newCol();
+    }
+  });
+  board.innerHTML = columns.filter(c => c.length).map(col => `<div class="col">${col.map(({ g, kids, cont }) => `
+    <section class="group${g.allDone ? " all-hatched" : ""}">
+      <div class="ghead">
+        <b>${g.title}${cont ? `<span class="cont">(cont.)</span>` : ""}${g.sub}</b>
+        <div class="labels">${STEPS.map((st, i) => `<span style="left:${stepPos(i)}%">${st}</span>`).join("")}</div>
+      </div>
+      ${kids.map(k => rowHtml.get(keyFor(k))).join("")}
+    </section>`).join("")}</div>`).join("");
 }
 
 /* =========================================================
@@ -474,24 +517,24 @@ function render() {
    ========================================================= */
 const MIN_COL_EM = 27;   // narrowest a column may get, in board-em
 function fitToScreen() {
-  if (!board.querySelector(".group")) return;
-  if (window.innerWidth < 700) { board.style.columnCount = 1; board.style.fontSize = "16px"; return; }
+  if (!laidOut) return;
+  if (window.innerWidth < 700) { board.style.fontSize = "16px"; buildColumns(1); return; }
   const avail = window.innerHeight - board.getBoundingClientRect().top - 16;
   const width = board.clientWidth;
   const fits = (cols, size) => {
-    board.style.columnCount = cols;
     board.style.fontSize = size + "px";
     const colWidth = (width - (cols - 1) * 0.8 * size) / cols;
     return colWidth >= MIN_COL_EM * size && board.scrollHeight <= avail;
   };
   let best = { cols: 1, size: 9 };
   for (let cols = 1; cols <= 4; cols++) {
+    buildColumns(cols);
     let lo = 9, hi = 22;
     if (!fits(cols, lo)) continue;
     for (let n = 0; n < 12; n++) { const mid = (lo + hi) / 2; if (fits(cols, mid)) lo = mid; else hi = mid; }
     if (lo > best.size + 0.3) best = { cols, size: lo };
   }
-  board.style.columnCount = best.cols;
+  buildColumns(best.cols);
   board.style.fontSize = Math.floor(best.size * 10) / 10 + "px";
 }
 let resizeTimer;

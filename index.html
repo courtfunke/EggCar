@@ -44,6 +44,13 @@
   .tools input { width: 200px; }
   .tools input:focus, .tools select:focus { outline: none; border-color: var(--yolk); }
   .updated { font-size: .78rem; color: var(--ink-soft); font-weight: 600; white-space: nowrap; }
+  .mode { display: inline-flex; background: var(--shell-2); border: 2px solid var(--line); border-radius: 999px; padding: 3px; }
+  .tools .mode button {
+    background: transparent; box-shadow: none; color: var(--ink-soft); padding: 4px 14px;
+  }
+  .tools .mode button[aria-checked="true"] { background: var(--nest-dark); color: #fff; box-shadow: none; }
+  .tools .mode button:active { transform: none; }
+  #nextClass { color: var(--nest); font-weight: 800; }
   .tools button {
     font: inherit; font-weight: 800; font-size: .85rem; cursor: pointer;
     background: var(--yolk); color: var(--ink); border: none; border-radius: 999px;
@@ -183,6 +190,11 @@
     <div class="tools">
       <input id="search" type="search" placeholder="🔍 Find a student…" aria-label="Search students">
       <select id="teacherFilter" aria-label="Filter by teacher"><option value="">All teachers</option></select>
+      <div class="mode" role="radiogroup" aria-label="Bell schedule">
+        <button type="button" role="radio" aria-checked="true" data-mode="regular">Regular</button>
+        <button type="button" role="radio" aria-checked="false" data-mode="early">Early</button>
+      </div>
+      <span class="updated" id="nextClass"></span>
       <span class="updated" id="updatedText">Loading…</span>
       <button id="refreshBtn" type="button">↻ Refresh</button>
     </div>
@@ -319,6 +331,7 @@ const board = document.getElementById("board");
 const searchEl = document.getElementById("search");
 const teacherEl = document.getElementById("teacherFilter");
 let allStudents = [];
+let wantedTeacher = "";   // the class to show ("" = all)
 let previousPositions = new Map();
 
 function eggSvg(hatched) {
@@ -344,14 +357,10 @@ function esc(str) {
 }
 
 function fillFilters() {
-  const keep = teacherEl.value;
   const teachers = [...new Set(allStudents.map(s => s.teacher).filter(Boolean))].sort();
   teacherEl.innerHTML = `<option value="">All teachers</option>` + teachers.map(t => `<option>${esc(t)}</option>`).join("");
-  // A link ending in ?teacher=Guntly opens straight to that class
-  const fromLink = new URLSearchParams(location.search).get("teacher") || "";
-  const linked = teachers.find(t => t.toLowerCase() === fromLink.trim().toLowerCase());
-  if (teachers.includes(keep)) teacherEl.value = keep;
-  else if (linked && !teacherEl.dataset.touched) teacherEl.value = linked;
+  const match = teachers.find(t => t.toLowerCase() === wantedTeacher.trim().toLowerCase());
+  teacherEl.value = match || "";
   teacherEl.style.display = teachers.length > 1 ? "" : "none";
 }
 
@@ -508,7 +517,61 @@ async function refresh() {
   }
 }
 
-[searchEl, teacherEl].forEach(el => el.addEventListener("input", () => { teacherEl.dataset.touched = "1"; previousPositions.clear(); render(); }));
+[searchEl, teacherEl].forEach(el => el.addEventListener("input", () => { wantedTeacher = teacherEl.value; previousPositions.clear(); render(); }));
+
+/* =========================================================
+   Class schedule: Regular / Early.
+   At each time (Central Time) the board switches to that class.
+   Before the first time of the day it shows every class.
+   Picking a class by hand works until the next scheduled switch.
+   ========================================================= */
+const SCHEDULES = {
+  regular: [["Guntly", "11:40"], ["Tewes", "12:45"], ["Campbell", "13:45"]],
+  early:   [["Guntly", "10:55"], ["Tewes", "11:25"], ["Campbell", "12:25"]],
+};
+let scheduleMode = "regular";          // always starts on Regular when the page loads
+let lastSlotKey = null;
+
+function centralNow() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date()).map(p => [p.type, p.value]));
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, mins: (+parts.hour % 24) * 60 + +parts.minute };
+}
+const toMins = t => { const [h, m] = t.split(":").map(Number); return h * 60 + m; };
+const pretty = t => { const [h, m] = t.split(":").map(Number); return `${(h % 12) || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
+
+function currentSlot() {
+  const { day, mins } = centralNow();
+  const list = SCHEDULES[scheduleMode];
+  let idx = -1;
+  list.forEach(([, t], i) => { if (mins >= toMins(t)) idx = i; });
+  return { idx, key: `${day}|${scheduleMode}|${idx}`, next: list[idx + 1] };
+}
+
+function applySchedule(force) {
+  const slot = currentSlot();
+  if (force || slot.key !== lastSlotKey) {
+    lastSlotKey = slot.key;
+    wantedTeacher = slot.idx >= 0 ? SCHEDULES[scheduleMode][slot.idx][0] : "";
+    if (allStudents.length) { fillFilters(); previousPositions.clear(); render(); }
+  }
+  document.getElementById("nextClass").textContent =
+    slot.next ? `Next: ${slot.next[0]} at ${pretty(slot.next[1])}` : "";
+}
+
+document.querySelectorAll(".mode button").forEach(btn => btn.addEventListener("click", () => {
+  scheduleMode = btn.dataset.mode;
+  document.querySelectorAll(".mode button").forEach(b => b.setAttribute("aria-checked", b === btn));
+  applySchedule(true);
+}));
+
+// A link ending in ?teacher=Guntly opens to that class until the next scheduled switch
+const fromLink = new URLSearchParams(location.search).get("teacher");
+if (fromLink) { lastSlotKey = currentSlot().key; wantedTeacher = fromLink; }
+applySchedule(!fromLink);
+setInterval(() => applySchedule(false), 15000);
 document.getElementById("refreshBtn").addEventListener("click", refresh);
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitToScreen);
 refresh();
